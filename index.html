@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AR Cube</title>
+<style>
+  :root { --ink:#f4f1ea; --panel:rgba(18,20,24,.72); --line:rgba(244,241,234,.18); --accent:#ff7a3d; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:#14161a; color:var(--ink);
+    font:15px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; overflow:hidden; }
+  #stage { position:fixed; inset:0;
+    background:
+      radial-gradient(120% 70% at 50% 100%, #2b3038 0%, #14161a 70%); }
+  #photo { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:none; }
+  #gl { position:absolute; inset:0; width:100%; height:100%; touch-action:none; display:block; }
+  #hint { position:absolute; top:14px; left:50%; transform:translateX(-50%);
+    background:var(--panel); border:1px solid var(--line); border-radius:999px;
+    padding:7px 14px; font-size:13px; white-space:nowrap; backdrop-filter:blur(10px);
+    -webkit-backdrop-filter:blur(10px); pointer-events:none; transition:opacity .4s; }
+  #bar { position:absolute; left:12px; right:12px; bottom:14px; display:flex; flex-direction:column; gap:10px;
+    background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:12px;
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); }
+  .row { display:flex; gap:8px; align-items:center; }
+  button, .btn { flex:1; min-height:46px; border-radius:12px; border:1px solid var(--line);
+    background:transparent; color:var(--ink); font:inherit; font-weight:600;
+    display:flex; align-items:center; justify-content:center; cursor:pointer; }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:#1a1206; flex:2; }
+  button[aria-pressed="true"] { background:rgba(244,241,234,.16); }
+  button:focus-visible, .btn:focus-within { outline:2px solid var(--ink); outline-offset:2px; }
+  label.tilt { display:flex; align-items:center; gap:10px; flex:1; font-size:13px; }
+  input[type=range] { flex:1; accent-color:var(--accent); height:28px; }
+  input[type=file] { position:absolute; width:1px; height:1px; opacity:0; }
+  #err { display:none; position:absolute; inset:0; place-items:center; padding:24px; text-align:center; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="photo" alt="Your camera photo">
+  <canvas id="gl" aria-label="3D cube. Drag to move, pinch to resize, twist with two fingers to turn."></canvas>
+  <div id="hint">Drag to move · pinch to resize · twist to turn</div>
+  <div id="err">3D graphics could not start in this browser.</div>
+  <div id="bar">
+    <div class="row">
+      <label class="tilt">Tilt
+        <input id="tilt" type="range" min="5" max="75" value="25" aria-label="Camera tilt, match to how far down your photo looks">
+      </label>
+    </div>
+    <div class="row">
+      <label class="btn primary">Take photo
+        <input id="cam" type="file" accept="image/*" capture="environment">
+      </label>
+      <button id="spin" aria-pressed="false">Spin</button>
+      <button id="reset">Reset</button>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function () {
+  var canvas = document.getElementById('gl');
+  var stage = document.getElementById('stage');
+  if (!window.THREE) { fail(); return; }
+  var renderer;
+  try { renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true }); }
+  catch (e) { fail(); return; }
+  function fail() { document.getElementById('err').style.display = 'grid'; }
+
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setClearColor(0x000000, 0);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  var scene = new THREE.Scene();
+  var EYE = 1.4;                       // camera height in metres
+  var camera = new THREE.PerspectiveCamera(60, 1, 0.05, 100);
+  camera.position.set(0, EYE, 0);
+  camera.rotation.order = 'YXZ';
+
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x555560, 0.85));
+  var sun = new THREE.DirectionalLight(0xffffff, 0.9);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(1024, 1024);
+  var sc = sun.shadow.camera; sc.left = -2; sc.right = 2; sc.top = 2; sc.bottom = -2; sc.near = 0.1; sc.far = 12;
+  sun.shadow.radius = 4;
+  scene.add(sun); scene.add(sun.target);
+
+  // Ground: invisible except for the cube's shadow
+  var ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.ShadowMaterial({ opacity: 0.38 }));
+  ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+
+  // Faint grid shown only before a photo is loaded
+  var grid = new THREE.GridHelper(20, 40, 0x6b7280, 0x3a3f48);
+  grid.material.transparent = true; grid.material.opacity = 0.55; scene.add(grid);
+
+  var SIZE = 0.3;
+  var cube = new THREE.Group();
+  var body = new THREE.Mesh(
+    new THREE.BoxGeometry(SIZE, SIZE, SIZE),
+    new THREE.MeshStandardMaterial({ color: 0xff7a3d, roughness: 0.45, metalness: 0.05 })
+  );
+  body.castShadow = true; cube.add(body);
+  cube.add(new THREE.LineSegments(
+    new THREE.EdgesGeometry(body.geometry),
+    new THREE.LineBasicMaterial({ color: 0xfff3e6 })
+  ));
+  scene.add(cube);
+
+  var scale = 1, spinning = false;
+  function place() {
+    cube.scale.setScalar(scale);
+    cube.position.y = SIZE * scale / 2;
+    sun.position.set(cube.position.x - 1.5, 4, cube.position.z + 2);
+    sun.target.position.set(cube.position.x, 0, cube.position.z);
+  }
+  function reset() {
+    scale = 1; cube.position.set(0, 0, -2.2); cube.rotation.set(0, Math.PI / 5, 0); place();
+  }
+  function setTilt(deg) { camera.rotation.x = -deg * Math.PI / 180; }
+  reset(); setTilt(25);
+
+  function resize() {
+    var w = stage.clientWidth, h = stage.clientHeight;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h; camera.updateProjectionMatrix();
+  }
+  window.addEventListener('resize', resize); resize();
+
+  // ---- Gestures ----
+  var ray = new THREE.Raycaster(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  var pts = new Map(), dragOff = null, pinch = null;
+
+  function groundAt(x, y) {
+    var r = canvas.getBoundingClientRect();
+    var ndc = new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1);
+    ray.setFromCamera(ndc, camera);
+    var hit = new THREE.Vector3();
+    return ray.ray.intersectPlane(plane, hit) ? hit : null;
+  }
+  function two() { var a = Array.from(pts.values()); return {
+    d: Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y),
+    a: Math.atan2(a[1].y - a[0].y, a[1].x - a[0].x) }; }
+  function rearm() {
+    dragOff = null; pinch = null;
+    if (pts.size === 1) {
+      var p = pts.values().next().value, g = groundAt(p.x, p.y);
+      if (g) dragOff = { x: cube.position.x - g.x, z: cube.position.z - g.z };
+    } else if (pts.size === 2) {
+      var t = two(); pinch = { d: t.d, a: t.a, s: scale, r: cube.rotation.y };
+    }
+  }
+  canvas.addEventListener('pointerdown', function (e) {
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); rearm();
+    document.getElementById('hint').style.opacity = 0;
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 1 && dragOff) {
+      var g = groundAt(e.clientX, e.clientY);
+      if (g) {
+        var x = g.x + dragOff.x, z = g.z + dragOff.z, d = Math.hypot(x, z);
+        if (d > 8) { x *= 8 / d; z *= 8 / d; }
+        cube.position.x = x; cube.position.z = z; place();
+      }
+    } else if (pts.size === 2 && pinch) {
+      var t = two();
+      scale = Math.min(6, Math.max(0.2, pinch.s * t.d / pinch.d));
+      cube.rotation.y = pinch.r - (t.a - pinch.a);
+      place();
+    }
+  });
+  function up(e) { pts.delete(e.pointerId); rearm(); }
+  canvas.addEventListener('pointerup', up);
+  canvas.addEventListener('pointercancel', up);
+  canvas.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    scale = Math.min(6, Math.max(0.2, scale * (e.deltaY < 0 ? 1.08 : 0.92))); place();
+  }, { passive: false });
+
+  // ---- Controls ----
+  document.getElementById('tilt').addEventListener('input', function (e) { setTilt(+e.target.value); });
+  document.getElementById('reset').addEventListener('click', reset);
+  var spinBtn = document.getElementById('spin');
+  spinBtn.addEventListener('click', function () {
+    spinning = !spinning; spinBtn.setAttribute('aria-pressed', String(spinning));
+  });
+  var photo = document.getElementById('photo'), lastUrl = null;
+  document.getElementById('cam').addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (!f) return;
+    if (lastUrl) URL.revokeObjectURL(lastUrl);
+    lastUrl = URL.createObjectURL(f);
+    photo.src = lastUrl; photo.style.display = 'block';
+    grid.visible = false;
+    e.target.value = '';
+  });
+
+  var prev = performance.now();
+  (function loop(now) {
+    var dt = Math.min(0.05, (now - prev) / 1000); prev = now;
+    if (spinning && pts.size < 2) cube.rotation.y += dt * 0.9;
+    renderer.render(scene, camera);
+    requestAnimationFrame(loop);
+  })(prev);
+})();
+</script>
+</body>
+</html>
